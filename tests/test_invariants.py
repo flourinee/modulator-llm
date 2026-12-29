@@ -269,19 +269,27 @@ def test_triton_and_flex_parity_on_cuda():
     assert torch.max(torch.abs(w1_t.grad - w1_p.grad)).item() < 1e-2
     assert torch.max(torch.abs(w2_t.grad - w2_p.grad)).item() < 1e-2
 
-    # 4. DispersiveBandAttention FlexAttention vs SDPA parity (N=128)
+    # 4. DispersiveBandAttention FlexAttention vs SDPA parity (N=128) under BF16 autocast
     cfg_flex = get_preset("tiny-debug", arch="modulator", use_flex_attention=True)
     attn_flex = DispersiveBandAttention(cfg_flex).to(device)
     attn_sdpa = DispersiveBandAttention(get_preset("tiny-debug", arch="modulator", use_flex_attention=False)).to(device)
     attn_sdpa.load_state_dict(attn_flex.state_dict())
 
-    z_a = torch.randn(1, 128, cfg_flex.d_full, device=device, dtype=torch.bfloat16)
+    z_flex = torch.randn(1, 128, cfg_flex.d_full, device=device, dtype=torch.bfloat16, requires_grad=True)
+    z_sdpa = z_flex.detach().clone().requires_grad_(True)
     from modulator_llm.model import build_rope_cache
 
-    cos, sin = build_rope_cache(128, cfg_flex.band_dim, device, z_a.dtype)
-    out_flex, _ = attn_flex(z_a, cfg_flex.d_full, cos, sin)
-    out_sdpa, _ = attn_sdpa(z_a, cfg_flex.d_full, cos, sin)
+    cos, sin = build_rope_cache(128, cfg_flex.band_dim, device, z_flex.dtype)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_flex, _ = attn_flex(z_flex, cfg_flex.d_full, cos, sin)
+        out_sdpa, _ = attn_sdpa(z_sdpa, cfg_flex.d_full, cos, sin)
     assert torch.max(torch.abs(out_flex.float() - out_sdpa.float())).item() < 2e-2
+
+    dy_a = torch.randn_like(out_flex)
+    out_flex.backward(dy_a)
+    out_sdpa.backward(dy_a)
+    assert attn_flex.raw_slopes.grad is not None and attn_sdpa.raw_slopes.grad is not None
+    assert torch.max(torch.abs(z_flex.grad.float() - z_sdpa.grad.float())).item() < 5e-2
 
 
 def test_end_to_end_training_resume_and_eval_smoke(tmp_path: Path):
