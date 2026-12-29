@@ -1,0 +1,8 @@
+torch>=2.5.0
+numpy>=1.26.0
+tokenizers>=0.20.0
+datasets>=3.0.0
+tqdm>=4.66.0
+lm-eval>=0.4.5
+matplotlib>=3.8.0
+pytest>=8.0.0

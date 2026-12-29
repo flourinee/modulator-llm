@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "modulator-llm"
+version = "0.1.0"
+description = "Bilingual Modulator (2D Haar Wavelet-Wavefield) vs Llama+MatFormer LLM training and evaluation suite"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5.0",
+    "numpy>=1.26.0",
+    "tokenizers>=0.20.0",
+    "datasets>=3.0.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+eval = [
+    "lm-eval>=0.4.5",
+    "matplotlib>=3.8.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["modulator_llm*"]
