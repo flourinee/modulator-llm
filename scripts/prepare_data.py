@@ -2,7 +2,7 @@
 
 Default 6-source non-gated HuggingFace streaming mix:
   - 25% openbmb/Ultra-FineWeb           (split='zh', column='content')
-  - 20% opencsg/chinese-fineweb-edu-v2  (split='train', column='text')
+  - 20% HuggingFaceFW/fineweb-2         (config='cmn_Hani', split='train', column='text')
   - 20% openbmb/Ultra-FineWeb           (split='en', column='content')
   - 15% HuggingFaceFW/fineweb-edu       (config='sample-10BT', split='train', column='text')
   - 12% HuggingFaceTB/smollm-corpus     (config='cosmopedia-v2', split='train', column='text')
@@ -17,8 +17,12 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
+
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
 
 import numpy as np
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
@@ -37,9 +41,9 @@ DEFAULT_BILINGUAL_MIX: List[Dict[str, Any]] = [
         "val_bucket": "val_zh",
     },
     {
-        "name": "cn_fineweb_edu_v2",
-        "repo": "opencsg/chinese-fineweb-edu-v2",
-        "config": None,
+        "name": "fineweb2_zh",
+        "repo": "HuggingFaceFW/fineweb-2",
+        "config": "cmn_Hani",
         "split": "train",
         "column": "text",
         "weight": 0.20,
@@ -109,7 +113,22 @@ def _open_hf_stream(spec: Dict[str, Any], hf_token: Optional[str] = None) -> Ite
         ds = load_dataset(spec["repo"], **kwargs)
 
     col = spec["column"]
-    for row in ds:
+    it = iter(ds)
+    consecutive_errors = 0
+    while True:
+        try:
+            row = next(it)
+            consecutive_errors = 0
+        except StopIteration:
+            break
+        except Exception as exc:
+            consecutive_errors += 1
+            print(f"[Stream Warn] {spec['name']} error ({consecutive_errors}/5): {exc}", file=sys.stderr)
+            if consecutive_errors >= 5:
+                print(f"[Stream Drop] Skipping unstable source {spec['name']}", file=sys.stderr)
+                break
+            time.sleep(min(10, 2 ** consecutive_errors))
+            continue
         text = row.get(col)
         if isinstance(text, str) and len(text) >= 16:
             yield text
