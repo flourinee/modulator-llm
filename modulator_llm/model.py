@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -245,7 +246,14 @@ class DispersiveBandAttention(nn.Module):
 
                 compiled_flex = _get_compiled_flex_attention()
                 out = compiled_flex(q, k, v, score_mod=score_mod, block_mask=block_mask)
-            except Exception:
+            except torch.OutOfMemoryError:
+                raise
+            except Exception as exc:
+                warnings.warn(
+                    f"FlexAttention failed ({type(exc).__name__}: {exc}). Falling back to SDPA.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 out = self._sdpa_dispersive(q, k, v, slopes, pos_offset)
         else:
             out = self._sdpa_dispersive(q, k, v, slopes, pos_offset)
@@ -545,9 +553,9 @@ class _BaseElasticLM(nn.Module):
         for idx, blk in enumerate(self.blocks):
             layer_past = past_key_values[idx] if past_key_values is not None else None
             if self.cfg.gradient_checkpointing and self.training and not use_cache:
+                # Bind the layer now, since backward recomputes it after the loop.
                 z, _ = grad_checkpoint(
-                    lambda inp: blk(inp, d_cut, cos, sin, pos_offset, None, False),
-                    z,
+                    blk, z, d_cut, cos, sin, pos_offset, layer_past,
                     use_reentrant=False,
                 )
             else:

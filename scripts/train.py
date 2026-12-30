@@ -261,6 +261,8 @@ def save_checkpoint(
     cfg_dict: Dict[str, Any],
     args_dict: Dict[str, Any],
     tag: str = "latest",
+    *,
+    rng_sub: Optional[np.random.Generator] = None,
 ) -> Path:
     """Atomically write checkpoint so Colab disconnects never leave a corrupt file."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -276,6 +278,9 @@ def save_checkpoint(
         "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
         "numpy_rng_state": np.random.get_state(),
     }
+    if rng_sub is not None:
+        # default_rng has its own state, independent of np.random.get_state().
+        payload["sub_ratio_rng_state"] = rng_sub.bit_generator.state
     target = out_dir / f"{tag}.pt"
     tmp = out_dir / f"{tag}.pt.tmp"
     torch.save(payload, str(tmp))
@@ -291,6 +296,8 @@ def load_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
+    *,
+    rng_sub: Optional[np.random.Generator] = None,
 ) -> Tuple[int, int]:
     ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     state = ckpt["model"]
@@ -309,6 +316,11 @@ def load_checkpoint(
             pass
     if ckpt.get("numpy_rng_state") is not None:
         np.random.set_state(ckpt["numpy_rng_state"])
+    if rng_sub is not None:
+        if "sub_ratio_rng_state" in ckpt:
+            rng_sub.bit_generator.state = ckpt["sub_ratio_rng_state"]
+        else:
+            print("[Resume] Legacy checkpoint lacks student width RNG state. Sampling restarts from the seed.")
 
     return int(ckpt["step"]), int(ckpt["data_cursor"])
 
@@ -364,6 +376,7 @@ def run_training(args: argparse.Namespace) -> Path:
 
     start_step = 0
     start_cursor = 0
+    rng_sub = np.random.default_rng(args.seed)
     if args.resume != "none":
         resume_path: Optional[Path] = None
         if args.resume == "auto":
@@ -374,10 +387,15 @@ def run_training(args: argparse.Namespace) -> Path:
             resume_path = Path(args.resume)
 
         if resume_path is not None and resume_path.exists():
-            start_step, start_cursor = load_checkpoint(resume_path, model, optimizer, device)
+            start_step, start_cursor = load_checkpoint(resume_path, model, optimizer, device, rng_sub=rng_sub)
             print(f"[Resume] Loaded {resume_path} -> step={start_step}, data_cursor={start_cursor}")
 
     stream = ShardedBlockStream(data_dir=data_dir, seq_len=seq_len, seed=args.seed, start_cursor=start_cursor)
+
+    def save_step(step: int, tag: str) -> Path:
+        return save_checkpoint(
+            out_dir, model, optimizer, step, stream.cursor, cfg.to_dict(), vars(args), tag=tag, rng_sub=rng_sub
+        )
 
     sub_ratios = [float(r) for r in args.sub_ratios]
     sub_probs = np.array([float(p) for p in args.sub_probs], dtype=np.float64)
@@ -394,7 +412,6 @@ def run_training(args: argparse.Namespace) -> Path:
     )
 
     metrics_path = out_dir / "metrics.jsonl"
-    rng_sub = np.random.default_rng(args.seed + start_step)
 
     model.train()
     t0 = time.perf_counter()
@@ -529,11 +546,11 @@ def run_training(args: argparse.Namespace) -> Path:
 
         # Milestone & rolling checkpoints
         if step == stage1_steps:
-            save_checkpoint(out_dir, model, optimizer, step, stream.cursor, cfg.to_dict(), vars(args), tag="stage1_end")
+            save_step(step, "stage1_end")
         if (args.save_interval > 0 and step % args.save_interval == 0) or step == max_steps:
-            save_checkpoint(out_dir, model, optimizer, step, stream.cursor, cfg.to_dict(), vars(args), tag="latest")
+            save_step(step, "latest")
 
-    final_path = save_checkpoint(out_dir, model, optimizer, max_steps, stream.cursor, cfg.to_dict(), vars(args), tag="final")
+    final_path = save_step(max_steps, "final")
     print(f"[Train] Completed! Final checkpoint saved at {final_path}")
     return final_path
 

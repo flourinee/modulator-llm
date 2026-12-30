@@ -29,8 +29,16 @@
 pytest -v tests/test_invariants.py
 ```
 
-### 2. Google Colab G4 一键训练
-将本目录上传至 Google Drive 的 `MyDrive/modulator-llm`，在 Colab 选择 **G4 GPU** 运行时打开 [notebooks/colab_g4_bilingual_train.ipynb](notebooks/colab_g4_bilingual_train.ipynb) 按单元执行即可。
+### 2. Google Colab 单卡训练
+将本目录上传至 Google Drive 的 `MyDrive/modulator-llm`，在 Colab 选择 GPU 运行时，打开 [训练 Notebook](notebooks/colab_g4_bilingual_train.ipynb)。默认训练批量面向 G4，换卡时请先检查显存和原生 BF16 支持。压测与正式训练分别从 `smoke/` 和 `full/` 下的检查点续训。
+
+可在第 3 节设置 `RUN_CONV_BENCHMARK = True`，或直接运行以下命令，无需语料或模型权重。
+
+```bash
+python scripts/bench_conv_backward.py --preset bilingual-185m --seq_len 1024 --repeats 16
+```
+
+基准在同一张卡上交替测量四种组合，分别切换参数梯度的原子累加与两阶段归约、输入梯度的 `16×32` 与 `4×32` 分块。默认训练使用两阶段归约和 `4×32`。输出包含预热后的反向耗时中位数、已分配显存峰值增量和五组梯度误差。显存不足时脚本会缩小测试批量，请按实际输出的形状比较各次结果。
 
 ### 3. 命令行手动运行示例
 ```bash

@@ -381,16 +381,21 @@ if _HAS_TRITON:
         tl.store(out_base + t_offs * stride_n + d_offs, acc.to(out_ptr.dtype.element_ty), mask=valid_out)
 
     @triton.jit
+    def _conv_write_grad(ptr, value, ATOMIC: tl.constexpr):
+        # Only the benchmark uses the atomic control. Training compiles out this branch.
+        if ATOMIC:
+            tl.atomic_add(ptr, value)
+        else:
+            tl.store(ptr, value)
+
+    @triton.jit
     def _triton_causal_conv2d_bwd_params_kernel(
         z_ptr,
         dy_ptr,
         w1_ptr,
         b1_ptr,
         w2_ptr,
-        dw1_ptr,
-        db1_ptr,
-        dw2_ptr,
-        db2_ptr,
+        partials_ptr,
         B,
         N,
         D,
@@ -399,6 +404,7 @@ if _HAS_TRITON:
         C_HID: tl.constexpr,
         BLOCK_T: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        ATOMIC: tl.constexpr = False,
     ):
         pid_b = tl.program_id(0)
         pid_t = tl.program_id(1)
@@ -413,7 +419,12 @@ if _HAS_TRITON:
             tl.float32
         )
 
-        tl.atomic_add(db2_ptr, tl.sum(dy))
+        # One private FP32 row per tile, packed as [dw1, db1, dw2, db2].
+        row = partials_ptr
+        if not ATOMIC:
+            tile = pid_b + tl.num_programs(0) * (pid_t + tl.num_programs(1) * pid_d)
+            row = partials_ptr + tile * (11 * C_HID + 1)
+        _conv_write_grad(row + 11 * C_HID, tl.sum(dy), ATOMIC)
 
         all_true = (t_offs == t_offs) & (d_offs == d_offs)
         z00 = _conv_load_shifted(base, t_offs, d_offs, -2, -2, N, D, stride_n, all_true)
@@ -445,19 +456,19 @@ if _HAS_TRITON:
             w2c = tl.load(w2_ptr + c).to(tl.float32)
             dpre = dy * w2c * dsilu
 
-            tl.atomic_add(dw2_ptr + c, tl.sum(dy * h))
-            tl.atomic_add(db1_ptr + c, tl.sum(dpre))
+            _conv_write_grad(row + 10 * C_HID + c, tl.sum(dy * h), ATOMIC)
+            _conv_write_grad(row + 9 * C_HID + c, tl.sum(dpre), ATOMIC)
 
-            dw_base = dw1_ptr + c * 9
-            tl.atomic_add(dw_base + 0, tl.sum(dpre * z00))
-            tl.atomic_add(dw_base + 1, tl.sum(dpre * z01))
-            tl.atomic_add(dw_base + 2, tl.sum(dpre * z02))
-            tl.atomic_add(dw_base + 3, tl.sum(dpre * z10))
-            tl.atomic_add(dw_base + 4, tl.sum(dpre * z11))
-            tl.atomic_add(dw_base + 5, tl.sum(dpre * z12))
-            tl.atomic_add(dw_base + 6, tl.sum(dpre * z20))
-            tl.atomic_add(dw_base + 7, tl.sum(dpre * z21))
-            tl.atomic_add(dw_base + 8, tl.sum(dpre * z22))
+            dw_base = row + c * 9
+            _conv_write_grad(dw_base + 0, tl.sum(dpre * z00), ATOMIC)
+            _conv_write_grad(dw_base + 1, tl.sum(dpre * z01), ATOMIC)
+            _conv_write_grad(dw_base + 2, tl.sum(dpre * z02), ATOMIC)
+            _conv_write_grad(dw_base + 3, tl.sum(dpre * z10), ATOMIC)
+            _conv_write_grad(dw_base + 4, tl.sum(dpre * z11), ATOMIC)
+            _conv_write_grad(dw_base + 5, tl.sum(dpre * z12), ATOMIC)
+            _conv_write_grad(dw_base + 6, tl.sum(dpre * z20), ATOMIC)
+            _conv_write_grad(dw_base + 7, tl.sum(dpre * z21), ATOMIC)
+            _conv_write_grad(dw_base + 8, tl.sum(dpre * z22), ATOMIC)
 
     @triton.jit
     def _triton_causal_conv2d_bwd_dz_kernel(
@@ -568,54 +579,7 @@ if _HAS_TRITON:
         @staticmethod
         def backward(ctx, dy: torch.Tensor):
             z_c, w1_c, b1_c, w2_c = ctx.saved_tensors
-            dy_c = dy.contiguous()
-            B, N, D = z_c.shape
-            c_hid = w1_c.shape[0]
-
-            dz = torch.empty_like(z_c)
-            dw1 = torch.zeros((c_hid, 3, 3), device=z_c.device, dtype=torch.float32)
-            db1 = torch.zeros((c_hid,), device=z_c.device, dtype=torch.float32)
-            dw2 = torch.zeros((c_hid,), device=z_c.device, dtype=torch.float32)
-            db2 = torch.zeros((1,), device=z_c.device, dtype=torch.float32)
-
-            block_t, block_d = 16, 32
-            grid = (B, triton.cdiv(N, block_t), triton.cdiv(D, block_d))
-
-            _triton_causal_conv2d_bwd_params_kernel[grid](
-                z_c,
-                dy_c,
-                w1_c,
-                b1_c,
-                w2_c,
-                dw1,
-                db1,
-                dw2,
-                db2,
-                B=B,
-                N=N,
-                D=D,
-                stride_b=z_c.stride(0),
-                stride_n=z_c.stride(1),
-                C_HID=c_hid,
-                BLOCK_T=block_t,
-                BLOCK_D=block_d,
-            )
-            _triton_causal_conv2d_bwd_dz_kernel[grid](
-                z_c,
-                dy_c,
-                w1_c,
-                b1_c,
-                w2_c,
-                dz,
-                B=B,
-                N=N,
-                D=D,
-                stride_b=z_c.stride(0),
-                stride_n=z_c.stride(1),
-                C_HID=c_hid,
-                BLOCK_T=block_t,
-                BLOCK_D=block_d,
-            )
+            dz, dw1, db1, dw2, db2 = _triton_causal_conv2d_backward(z_c, dy.contiguous(), w1_c, b1_c, w2_c)
             return (
                 dz,
                 dw1.to(w1_c.dtype),
@@ -623,6 +587,39 @@ if _HAS_TRITON:
                 dw2.to(w2_c.dtype),
                 db2.to(ctx.b2_dtype),
             )
+
+    def _triton_causal_conv2d_backward(z, dy, w1, b1, w2, *, atomic: bool = False, dz_t: int = 4):
+        """Launch on contiguous tensors. The keyword overrides isolate the two optimizations in benchmarks."""
+        B, N, D = z.shape
+        c_hid = w1.shape[0]
+        param_t, block_d = 16, 32
+        d_tiles = triton.cdiv(D, block_d)
+        param_grid = (B, triton.cdiv(N, param_t), d_tiles)
+        sizes = (9 * c_hid, c_hid, c_hid, 1)
+        if atomic:
+            partials = torch.zeros((1, sum(sizes)), device=z.device, dtype=torch.float32)
+        else:
+            partials = torch.empty((math.prod(param_grid), sum(sizes)), device=z.device, dtype=torch.float32)
+
+        _triton_causal_conv2d_bwd_params_kernel[param_grid](
+            z, dy, w1, b1, w2, partials,
+            B=B, N=N, D=D, stride_b=z.stride(0), stride_n=z.stride(1),
+            C_HID=c_hid, BLOCK_T=param_t, BLOCK_D=block_d, ATOMIC=atomic,
+        )
+        # Reduce all parameters together. Release scratch before allocating dz.
+        totals = partials[0] if atomic else partials.sum(dim=0)
+        del partials
+        dw1, db1, dw2, db2 = totals.split(sizes)
+
+        # The unrolled 3x3 input gradient needs a smaller tile to limit register pressure.
+        dz = torch.empty_like(z)
+        dz_grid = (B, triton.cdiv(N, dz_t), d_tiles)
+        _triton_causal_conv2d_bwd_dz_kernel[dz_grid](
+            z, dy, w1, b1, w2, dz,
+            B=B, N=N, D=D, stride_b=z.stride(0), stride_n=z.stride(1),
+            C_HID=c_hid, BLOCK_T=dz_t, BLOCK_D=block_d,
+        )
+        return dz, dw1.view_as(w1), db1, dw2, db2
 
     @triton.jit
     def _triton_haar4_glu_fwd_kernel(

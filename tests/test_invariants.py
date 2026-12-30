@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 try:
     import pytest
@@ -205,6 +207,29 @@ def test_streaming_cache_equivalence(arch: str, keep_ratio: float, prefill_len: 
         assert torch.equal(gen_cached, gen_uncached)
 
 
+@_mark_parametrize("arch", ["modulator", "llama_matformer"])
+@_mark_parametrize("keep_ratio", [1.0, 0.5, 0.25])
+def test_gradient_checkpointing_parity(arch: str, keep_ratio: float):
+    """Recomputation must use the original layer, including at the student widths."""
+    torch.manual_seed(412)
+    cfg = get_preset("tiny-debug", arch=arch, use_triton_ops=False, use_flex_attention=False)
+    model = build_model(cfg).train()
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    target = torch.randint(0, cfg.vocab_size, (2, 16))
+
+    def backward(checkpointing: bool):
+        cfg.gradient_checkpointing = checkpointing
+        model.zero_grad(set_to_none=True)
+        logits = model(x, keep_ratio=keep_ratio)
+        torch.nn.functional.cross_entropy(logits.flatten(0, 1), target.flatten()).backward()
+        return logits.detach(), {name: p.grad for name, p in model.named_parameters()}
+
+    logits, grads = backward(False)
+    recomputed, checkpoint_grads = backward(True)
+    torch.testing.assert_close(recomputed, logits)
+    torch.testing.assert_close(checkpoint_grads, grads)
+
+
 @_mark_skipif(not has_triton_ops(), reason="Requires CUDA GPU with Triton installed")
 def test_triton_and_flex_parity_on_cuda():
     torch.manual_seed(123)
@@ -260,28 +285,34 @@ def test_triton_and_flex_parity_on_cuda():
     b2_p = b2_t.detach().clone().requires_grad_(True)
 
     y_t = causal_wavefront_conv2d(z_t, w1_t, b1_t, w2_t, b2_t, use_triton=True)
-    y_p = _pt_causal_wavefront_conv2d(z_p, w1_p, b1_p, w2_p, b2_p)
+    with torch.backends.cudnn.flags(allow_tf32=False):
+        y_p = _pt_causal_wavefront_conv2d(z_p, w1_p, b1_p, w2_p, b2_p)
     assert torch.max(torch.abs(y_t - y_p)).item() < 1e-4
     dy = torch.randn_like(y_t)
     y_t.backward(dy)
-    y_p.backward(dy)
+    with torch.backends.cudnn.flags(allow_tf32=False):
+        y_p.backward(dy)
     assert torch.max(torch.abs(z_t.grad - z_p.grad)).item() < 1e-3
     assert torch.max(torch.abs(w1_t.grad - w1_p.grad)).item() < 1e-2
+    assert torch.max(torch.abs(b1_t.grad - b1_p.grad)).item() < 1e-2
     assert torch.max(torch.abs(w2_t.grad - w2_p.grad)).item() < 1e-2
+    assert torch.max(torch.abs(b2_t.grad - b2_p.grad)).item() < 1e-2
 
-    # 4. DispersiveBandAttention FlexAttention vs SDPA parity (N=128) under BF16 autocast
+    # 4. Require the actual FlexAttention path. Older GPUs lack native BF16.
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
     cfg_flex = get_preset("tiny-debug", arch="modulator", use_flex_attention=True)
     attn_flex = DispersiveBandAttention(cfg_flex).to(device)
     attn_sdpa = DispersiveBandAttention(get_preset("tiny-debug", arch="modulator", use_flex_attention=False)).to(device)
     attn_sdpa.load_state_dict(attn_flex.state_dict())
 
-    z_flex = torch.randn(1, 128, cfg_flex.d_full, device=device, dtype=torch.bfloat16, requires_grad=True)
+    z_flex = torch.randn(1, 128, cfg_flex.d_full, device=device, dtype=dtype, requires_grad=True)
     z_sdpa = z_flex.detach().clone().requires_grad_(True)
     from modulator_llm.model import build_rope_cache
 
     cos, sin = build_rope_cache(128, cfg_flex.band_dim, device, z_flex.dtype)
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        out_flex, _ = attn_flex(z_flex, cfg_flex.d_full, cos, sin)
+    with torch.amp.autocast("cuda", dtype=dtype):
+        with patch.object(attn_flex, "_sdpa_dispersive", side_effect=AssertionError("Unexpected SDPA fallback")):
+            out_flex, _ = attn_flex(z_flex, cfg_flex.d_full, cos, sin)
         out_sdpa, _ = attn_sdpa(z_sdpa, cfg_flex.d_full, cos, sin)
     assert torch.max(torch.abs(out_flex.float() - out_sdpa.float())).item() < 2e-2
 
@@ -290,6 +321,51 @@ def test_triton_and_flex_parity_on_cuda():
     out_sdpa.backward(dy_a)
     assert attn_flex.raw_slopes.grad is not None and attn_sdpa.raw_slopes.grad is not None
     assert torch.max(torch.abs(z_flex.grad.float() - z_sdpa.grad.float())).item() < 5e-2
+
+    with patch("modulator_llm.model._get_compiled_flex_attention", side_effect=RuntimeError("compile failed")):
+        with warnings.catch_warnings(record=True) as caught, torch.amp.autocast("cuda", dtype=dtype):
+            warnings.simplefilter("always")
+            fallback, _ = attn_flex(z_flex, cfg_flex.d_full, cos, sin)
+        assert any("compile failed" in str(w.message) and "SDPA" in str(w.message) for w in caught)
+        torch.testing.assert_close(fallback, out_sdpa)
+
+
+@_mark_skipif(not has_triton_ops(), reason="Requires CUDA GPU with Triton installed")
+def test_conv_backward_partial_tiles():
+    """Exercise both tile heights, a ragged feature axis and the production channel count."""
+    torch.manual_seed(314)
+    z = torch.randn(2, 67, 19, device="cuda").transpose(1, 2)
+    dy = torch.randn_like(z)
+    params = [torch.randn(*shape, device="cuda") * 0.2 for shape in [(16, 3, 3), (16,), (16,), (1,)]]
+    inputs = [t.requires_grad_() for t in (z, *params)]
+    ref_inputs = [t.detach().cpu().requires_grad_() for t in inputs]
+    y = causal_wavefront_conv2d(*inputs, use_triton=True)
+    ref_y = _pt_causal_wavefront_conv2d(*ref_inputs)
+    torch.testing.assert_close(y.cpu(), ref_y, atol=1e-5, rtol=1e-5)
+    grads = torch.autograd.grad(y, inputs, dy, retain_graph=True)
+    repeated = torch.autograd.grad(y, inputs, dy)
+    ref_grads = torch.autograd.grad(ref_y, ref_inputs, dy.cpu())
+    torch.testing.assert_close(grads, repeated, atol=0, rtol=0)
+    torch.testing.assert_close(tuple(g.cpu() for g in grads), ref_grads, atol=1e-4, rtol=1e-4)
+
+
+def test_stage2_resume_matches_uninterrupted_training(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    build_synthetic_dataset(data_dir, vocab_size=512, train_tokens=1024, val_tokens=64, seed=42)
+    parser = build_train_parser()
+    args = parser.parse_args([
+        "--preset", "tiny-debug", "--cpu", "--data_dir", str(data_dir),
+        "--out_dir", str(tmp_path / "continuous"), "--max_steps", "6", "--stage1_ratio", "0.5",
+        "--seq_len", "16", "--micro_bs", "1", "--grad_accum", "2", "--eval_batches", "1",
+        "--save_interval", "4",
+    ])
+    continuous = torch.load(run_training(args), map_location="cpu", weights_only=False)
+    # The rolling backup is from step 4, after the first two student width draws.
+    args.resume = str(Path(args.out_dir) / "prev_latest.pt")
+    args.out_dir = str(tmp_path / "resumed")
+    resumed = torch.load(run_training(args), map_location="cpu", weights_only=False)
+    assert resumed["data_cursor"] == continuous["data_cursor"] == 12
+    torch.testing.assert_close(resumed["model"], continuous["model"], rtol=0, atol=0)
 
 
 def test_end_to_end_training_resume_and_eval_smoke(tmp_path: Path):
@@ -443,14 +519,18 @@ if __name__ == "__main__":
     print("[5/6] test_streaming_cache_equivalence ...")
     for a in ("modulator", "llama_matformer"):
         for r in (1.0, 0.5, 0.25):
+            test_gradient_checkpointing_parity(a, r)
             for pl in (1, 7):
                 test_streaming_cache_equivalence(a, r, pl)
     if has_triton_ops():
         print("[5b/6] test_triton_and_flex_parity_on_cuda ...")
         test_triton_and_flex_parity_on_cuda()
+        test_conv_backward_partial_tiles()
     else:
         print("[5b/6] test_triton_and_flex_parity_on_cuda SKIPPED (no CUDA+Triton)")
     print("[6/6] test_end_to_end_training_resume_and_eval_smoke ...")
     with tempfile.TemporaryDirectory() as td:
         test_end_to_end_training_resume_and_eval_smoke(Path(td))
+    with tempfile.TemporaryDirectory() as td:
+        test_stage2_resume_matches_uninterrupted_training(Path(td))
     print("ALL TESTS PASSED!")
